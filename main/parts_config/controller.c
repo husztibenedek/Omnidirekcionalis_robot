@@ -201,7 +201,7 @@ void PIDloop(void *pvParameter){
 } 
 
 /**
- * @brief distance tempomat
+ * @brief PD controller
  * @param distance measured by UV senzor
  * @param vbx Linear velocity of the robot along the X axis
  * @param vby Linear velocity of the robot along the Y axis
@@ -249,7 +249,12 @@ void pdcontroller(float dist, float vbx, float vby, float wbz){
     PD.prev_speed = output;
     motionVector(output,vby,wbz);
 }
-
+/**
+ * @brief distance tempomat
+ * @param vbx Linear velocity of the robot along the X axis
+ * @param vby Linear velocity of the robot along the Y axis
+ * @param wbz Angular velocity of the robot around the Z axis
+ */
 void distContr(float vbx, float vby, float wbz){
 
     UltrasonicMeasure(&UV_sensor1);
