@@ -1,16 +1,21 @@
 #include "controller.h"
 #include "motor.h"
+#include "ultrasonic.h" 
 
-
+//speed controller
 pid_t PID;
 extern motorControl_t motors[3];
-
 extern float _Ts ; //10ms
 extern float _Kp ; // proportional gain
 extern float _Ki ; // integral gain
 extern float _Kd ; // derivative gain
 extern float _Tf ; //derivative filter time constant = aluláteresztő szűrő időállandója
 
+// distance controller 
+tempomat_t PD;
+const float D_Kp = 1;
+const float D_Kd = 0.02;
+const float min_dist_limit = 0.01; //10 mm
 
 const int table_size = 10;
 const float table_pwm[] = {-100, -83.0174, -63.6241, -40.1157, -17.7504, 17.1016, 51.8858, 62.1894, 77.2195, 100};
@@ -30,12 +35,13 @@ void pidController(int motor_index){
     float error = r - y;
     float dt = _Ts;
 
-    
     if (fabs(r) < 0.001f) {
         motors[motor_index].PID.integralError = 0.0f;
         motors[motor_index].PID.output = 0.0f;
-        //motors[motor_index].PID.prevError = 0.0f;
-        //motors[motor_index].PID.prev_D = 0.0f;
+        motors[motor_index].PID.prevError = 0.0f;
+        motors[motor_index].PID.prev_D = 0.0f;
+        motors[motor_index].PID.prevOmega = y;
+        motors[motor_index].PID.prevTarget = r;
         SetMotor(motor_index, 0.0f);
         return;
     }
@@ -44,18 +50,18 @@ void pidController(int motor_index){
     float P = _Kp * error;
 
     // D tag
-    float d_error = (error - motors[motor_index].PID.prevError) / dt;
+    float d_error = (-_Kd) * (y - motors[motor_index].PID.prevOmega) / dt;
     // alpha egy diszkrét elsőrendű szűrő (vagy exponenciális simító) együtthatója -> magas frekvenciájú zajszűrő
     float alpha = _Tf/(_Tf + dt);
-    float D = alpha*motors[motor_index].PID.prev_D + (1-alpha) * _Kd * d_error;
+    float D = alpha*motors[motor_index].PID.prev_D + (1-alpha) * d_error;
 
     // I tag 
     //Anti windup
     float dummy_I = _Ki * motors[motor_index].PID.integralError;
     float dummyOutput = P + dummy_I + D; //
     
-    bool upperLimit = (dummyOutput < 16) || (error < 0);
-    bool bottomlimit = (dummyOutput > -16) || (error > 0);
+    bool upperLimit = (dummyOutput < 6.1) || (error < 0);
+    bool bottomlimit = (dummyOutput > -6.1) || (error > 0);
 
     if(upperLimit && bottomlimit){
         motors[motor_index].PID.integralError += error * dt;
@@ -71,7 +77,6 @@ void pidController(int motor_index){
     motors[motor_index].PID.prevTarget = r;
     motors[motor_index].PID.output = output;
     
-
     //nemlin lookup Table meghívása
     float p_output = pointLookUptable(motor_index, output);
     motors[motor_index].PID.pwm = p_output;
@@ -117,19 +122,32 @@ float pointLookUptable(int motor_index ,float input){
 
 /**
  * @brief Calculates the wheel speeds from the chassis linear and angular velocities for a 3-wheel omni robot
- * @param vbx Angular velocity of the robot around the Z axis 
- * @param vby Linear velocity of the robot along the X axis
- * @param wbz Linear velocity of the robot along the Y axis
+ * @param vbx Linear velocity of the robot along the X axis
+ * @param vby Linear velocity of the robot along the Y axis
+ * @param wbz Angular velocity of the robot around the Z axis 
+
  */
 void motionVector(float vbx, float vby, float wbz){
 
-    float u1 = ((-0.5*vbx / 42) - (sin60 *vby / 42) + (d * wbz)) / radius;
-    float u2 = ((-0.5*vbx / 42) + (sin60 *vby / 42) + (d * wbz)) / radius;
-    float u3 = (vbx / 42 + (d * wbz)) / radius;
+    float u[3] = {0,0,0};
+    float top_speed = maxSpeed;
+
+    u[0] = ((-cos30 * vbx)+(0.5 * vby)  + (d * wbz)) / radius;
+    u[1] = ((cos30 * vbx) + (0.5 * vby) + (d * wbz)) / radius;
+    u[2] = (vby+ (d * wbz)) / radius;
     
-    motors[0].PID.targetOmega = u1;
-    motors[1].PID.targetOmega = u2;
-    motors[2].PID.targetOmega = u3;
+    //limitáció
+    for(int i = 0;i<3;i++){
+        if(fabs(u[i])>top_speed){
+            top_speed = fabs(u[i]);
+        }
+    }
+
+    float scale = maxSpeed / top_speed;
+    motors[0].PID.targetOmega = scale * u[0];
+    motors[1].PID.targetOmega = scale * u[1];
+    motors[2].PID.targetOmega = scale * u[2];
+    
 }
 
 /**
@@ -144,6 +162,17 @@ void setPIDParam(float Kp, float Ki, float Kd, float Tf){
     _Ki = Ki;
     _Kd = Kd;
     _Tf = Tf; 
+}
+
+
+/**
+ * @brief set speed for one individual wheel
+ * @param motorId id of the seleceted wheel id = [1 - 3]
+ * @param speed desired speed [rad/s] 
+ */    
+void velocity(int motorId, float speed){
+    int id = motorId-1;
+    motors[id].PID.targetOmega = speed;
 }
 
 /**
@@ -172,11 +201,62 @@ void PIDloop(void *pvParameter){
 } 
 
 /**
- * @brief set speed for one individual wheel
- * @param motorId id of the seleceted wheel id = [1 - 3]
- * @param speed desired speed [rad/s] 
- */    
-void velocity(int motorId, float speed){
-    int id = motorId-1;
-    motors[id].PID.targetOmega = speed;
+ * @brief distance tempomat
+ * @param distance measured by UV senzor
+ * @param vbx Linear velocity of the robot along the X axis
+ * @param vby Linear velocity of the robot along the Y axis
+ * @param wbz Angular velocity of the robot around the Z axis
+ */
+void pdcontroller(float dist, float vbx, float vby, float wbz){
+    
+    float distance = dist/100;
+    float prevdist = PD.prev_dist;
+    float relSpeed = 0.0f;
+    float output = vbx;
+    
+    if(PD.target_det && distance > 0.0){
+        if(!PD.first_measure){
+            PD.first_measure = true;
+            PD.prev_dist = distance;
+            PD.prev_speed = 0.0f;
+        }
+        else{
+            relSpeed = (distance - prevdist)/ _Ts;
+        }
+        PD.first_measure = true;
+        PD.prev_dist = distance;
+
+        float error = distance - PD.target_dist;
+        if(fabsf(error) <= min_dist_limit ){
+            error = 0.0f;
+        }
+        output = D_Kp * error + D_Kd * relSpeed;
+    }
+    else{
+        PD.first_measure = false;
+        output = vbx;
+    }
+    if(output > maxSpeed)  output = maxSpeed;
+    if(output < -maxSpeed) output = -maxSpeed;
+    
+    if(distance < 0.05)
+    {
+        PD.prev_speed = 0;
+        motionVector(0,0,0);
+        return;
+    }
+
+    PD.prev_speed = output;
+    motionVector(output,vby,wbz);
+}
+
+void distContr(float vbx, float vby, float wbz){
+
+    UltrasonicMeasure(&UV_sensor1);
+    if(UV_sensor1.distance < 50){
+        PD.target_det = true;
+    }else{
+        PD.target_det = false;
+    }
+    pdcontroller(UV_sensor1.distance,vbx,vby,wbz);
 }
